@@ -52,8 +52,65 @@ static void checkSwapRouting() {
     assert(disks.IsDiskBusy(0));
 }
 
+// 模拟短进程的最后一次读写。测试只观察出队顺序，不改变服务时间。
+static DiskRequest finalRequest(int pid, int track, bool write = true) {
+    DiskRequest request(pid, track, false, -1, write);
+    request.finishing_io = true;
+    return request;
+}
+
+static void checkFinishingIO() {
+    // 1 号固态盘上，进程 2 已经在写。3 在正常顺序中排第一，4、5 即将退出。
+    HardDisk ssd(1, DISK_SCAN);
+    ssd.SubmitRequest(DiskRequest(2, 50, false, -1, true));
+    ssd.SubmitRequest(DiskRequest(3, 55, false, -1, true));
+    ssd.SubmitRequest(finalRequest(4, 80));
+    ssd.SubmitRequest(finalRequest(5, 90));
+    assert(finish(ssd) == 2);  // 不抢占正在服务的请求。
+    assert(finish(ssd) == 4);  // 允许一次优先服务。
+    assert(finish(ssd) == 3);  // 下一次必须按原顺序，不能连续插队。
+    assert(finish(ssd) == 5);
+
+    // 同磁道先来的写请求必须先完成，避免后来的写入越过它。
+    ssd.SubmitRequest(DiskRequest(6, 100));
+    ssd.SubmitRequest(DiskRequest(7, 110, false, -1, true));
+    ssd.SubmitRequest(finalRequest(8, 110));
+    for (int id : {6, 7, 8}) assert(finish(ssd) == id);
+
+    // 机械盘的扫描方向、任何盘的 FCFS 顺序均不改变。
+    for (DiskSchedPolicy policy : {DISK_SCAN, DISK_FCFS}) {
+        HardDisk disk(0, policy);
+        disk.SubmitRequest(DiskRequest(2, 50));
+        disk.SubmitRequest(DiskRequest(3, 60));
+        disk.SubmitRequest(finalRequest(4, 90, false));
+        for (int id : {2, 3, 4}) assert(finish(disk) == id);
+    }
+
+    // SSTF 支持短读优先，但不能用写请求替代下一笔读请求。
+    HardDisk near(0, DISK_SSTF);
+    near.SubmitRequest(DiskRequest(2, 50));
+    near.SubmitRequest(DiskRequest(3, 51));
+    near.SubmitRequest(finalRequest(4, 90, false));
+    for (int id : {2, 4, 3}) assert(finish(near) == id);
+    near.SubmitRequest(DiskRequest(5, 50));
+    near.SubmitRequest(DiskRequest(6, 51));
+    near.SubmitRequest(finalRequest(7, 90));
+    for (int id : {5, 6, 7}) assert(finish(near) == id);
+
+    // 队首先等过 7 笔，第 8 笔服务期间再来一个短任务，仍必须先取老请求。
+    HardDisk aged(0, DISK_SSTF);
+    aged.SubmitRequest(DiskRequest(2, 0));
+    aged.SubmitRequest(DiskRequest(3, 190));
+    for (int pid = 4; pid <= 10; ++pid) aged.SubmitRequest(DiskRequest(pid, 1));
+    assert(finish(aged) == 2);
+    for (int pid = 4; pid <= 9; ++pid) assert(finish(aged) == pid);
+    aged.SubmitRequest(finalRequest(11, 2, false));
+    for (int id : {10, 3, 11}) assert(finish(aged) == id);
+}
+
 int main() {
     checkSwapRouting();
+    checkFinishingIO();
     // 一个远请求与一串近请求竞争。第 8 个请求完成后应优先处理远请求。
     HardDisk busy(0, DISK_SSTF);
     busy.SubmitRequest(DiskRequest(2, 0));
@@ -88,5 +145,5 @@ int main() {
     disk.RemoveProcess(6);
     assert(finish(disk) == 7);
     assert(disk.IsIdle() && disk.GetCompletedCount() == 5);
-    std::cout << "PASS: swap routing, FCFS, SSTF, SCAN/LOOK order, reversal, cancellation\n";
+    std::cout << "PASS: bounded final I/O, swap routing, FCFS, SSTF, SCAN/LOOK order, reversal, cancellation\n";
 }

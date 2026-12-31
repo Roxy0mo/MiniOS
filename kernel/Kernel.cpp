@@ -39,6 +39,11 @@ Kernel::Kernel(const SystemConfig& cfg, bool verbose)
       mem_mgr_(NULL),
       dev_mgr_(NULL),
       disk_mgr_(NULL) {
+    // 与 MemoryManager 的构造规则一致。例：16 KB 内存、每页 4 KB，可放 4 页。
+    const unsigned int pageSize = cfg.page_size ? cfg.page_size : 4096;
+    frame_count_ = cfg.ram_bytes / pageSize;
+    if (frame_count_ == 0) frame_count_ = 1;
+
     proc_mgr_ = new ProcessManager(cfg.sched_policy, this);
     mem_mgr_  = new MemoryManager(cfg.ram_bytes, cfg.page_size, cfg.page_policy);
     dev_mgr_  = new DeviceManager(this);
@@ -85,6 +90,8 @@ void Kernel::OnProcessTerminated(int pid) {
         PCB* p = proc_mgr_ ? proc_mgr_->GetPCB(pid) : NULL;
         HwHal::Get().acct_proc_exit(pid, p ? p->GetServiceTicks() : 1);
     }
+    // 强制终止的进程可能没有机会重试，不能让它一直占用待重试名额。
+    pending_retries_.erase(pid);
     mem_mgr_->FreeProcessMemory(pid);
     dev_mgr_->ReleaseAllForProcess(pid);
     // 进程可能在多块盘上都申请过空间。每块盘都要回收它尚未主动释放的块。
@@ -107,6 +114,7 @@ void Kernel::OnSwapInComplete(int pid, int page_no, bool is_write) {
     if (!pcb || pcb->GetState() != STATE_BLOCKED_PF) return;
 
     // 磁盘传输完成后，先建立页表映射，再唤醒进程。原来的读写指令还要重试。
+    // 换入完成只代表页面已经到达，进程还要排队等 CPU。这里暂不移出待重试集合。
     mem_mgr_->CompleteSwapIn(pid, page_no, is_write);
     proc_mgr_->WakeupProcess(pid, true);
 }
@@ -180,19 +188,24 @@ void Kernel::ExecuteOneCpuCycle() {
             bool write = ins.op == OP_STORE;
             int page = 0;
             if (mem_mgr_->TryAccess(pid, ins.arg1, write, page)) {
+                // 成功访问后才移除。首次访问就命中时，集合中没有该 PID，erase 也安全。
+                pending_retries_.erase(pid);
                 // 本周期已经执行了指令。硬件返回 5 个周期时，只需再停顿 4 个周期。
                 int cycles = mem_mgr_->GetLastAccessCycles();
                 if (cycles > 1) mem_stall_cycles_ += cycles - 1;
                 pcb->AdvancePC();
             } else {
-                // TryAccess 已经把这次失败计入缺页数。开机时前几次访问常常都缺页，
-                // 先累计到 8 次再判断，避免仅凭第一次访问的 1/1 就限制双盘并行。
-                const int minFaults = 8;
-                const double highFaultRatePct = 75.0;
-                // GetFaultRate 返回百分数。8/10 = 80% 会触发限制，9/12 = 75% 不会。
-                // 每次缺页重新判断，后续命中增多、累计缺页率回落后即可恢复分流。
-                const bool pressure = mem_mgr_->GetPageFaultCount() >= minFaults &&
-                                      mem_mgr_->GetFaultRate() > highFaultRatePct;
+                // 一条指令可能反复缺页，而一个进程此时只能等待这一条指令。
+                // 用集合按 PID 去重，避免同一页连续失败几次就被当成几个进程。
+                pending_retries_.insert(pid);
+
+                // 例如 4 个页框已有 5 个进程在等页面，再加快并行换入就可能把
+                // 别人刚换回、尚未使用的页挤掉。等重试成功后，压力会自然下降。
+                // 给只用过 1～2 拍、从当前指令起还剩至多 3 条的进程保留分流机会。
+                // 这只是短任务估计。每次重试都耗费服务时间，不会永远享受例外。
+                const bool shortTask = pcb->GetServiceTicks() <= 2 &&
+                                       pcb->GetCode().size() - pcb->GetPC() <= 3;
+                const bool pressure = pending_retries_.size() > frame_count_ && !shortTask;
 
                 // 缺页时不能推进 PC（下一条要执行的指令位置）。当前进程会阻塞，
                 // 换入完成后由 OnSwapInComplete 唤醒，重新执行这条 LOAD 或 STORE。
@@ -225,7 +238,11 @@ void Kernel::ExecuteOneCpuCycle() {
             // DISK_W 0 25 表示向 0 号盘的 25 号磁道写入。读写共用同一个提交接口。
             // 请求被接受后进程立即阻塞。先推进 PC，唤醒后才不会重复提交同一次读写。
             pcb->AdvancePC();
-            if (!disk_mgr_->RequestDiskIO(pid, ins.arg1, ins.arg2, ins.op == OP_DISK_W)) {
+            // PC 已经前进。若短进程本次读写完成后只剩 EXIT，排队时间很可能
+            // 占据它的大部分周转时间。仅给磁盘一个提示，不改变 CPU 的就绪队列。
+            const bool finishing = pcb->GetServiceTicks() <= 2 && pcb->HasMoreInstructions() &&
+                                   pcb->CurrentInstruction().op == OP_EXIT;
+            if (!disk_mgr_->RequestDiskIO(pid, ins.arg1, ins.arg2, ins.op == OP_DISK_W, finishing)) {
                 std::cerr << "[WARN] Invalid disk: " << ins.arg1 << std::endl;
             }
             break;

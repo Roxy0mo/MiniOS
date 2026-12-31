@@ -3,6 +3,7 @@
 #include <iostream>
 #include <cstdlib>
 #include <climits>
+#include <algorithm>
 
 namespace minios {
 
@@ -66,8 +67,7 @@ std::list<DiskRequest>::iterator HardDisk::PickNextSSTF() {
     auto best = io_queue_.begin();
     // SSTF 按到达顺序保存等待队列。若队首已经等过 8 次完成事件，
     // 就让它先执行，避免近磁道请求不断插队。这里数的是请求，不是时钟周期。
-    const int maxBypass = 8;
-    if (completed_count_ - best->queued_at >= maxBypass) return best;
+    if (completed_count_ - best->queued_at >= MAX_BYPASS) return best;
     for (auto it = io_queue_.begin(); it != io_queue_.end(); ++it) {
         if (std::abs(it->track - current_track_) < std::abs(best->track - current_track_)) {
             best = it;
@@ -77,9 +77,32 @@ std::list<DiskRequest>::iterator HardDisk::PickNextSSTF() {
 }
 
 void HardDisk::StartNextRequest() {
-    if (io_queue_.empty()) return;
-    // FCFS 按到达顺序出队，扫描队列已经排好序，只有 SSTF 需要现场比较。
-    auto next = policy_ == DISK_SSTF ? PickNextSSTF() : io_queue_.begin();
+    if (io_queue_.empty()) {
+        expedited_last_ = false;
+        return;
+    }
+
+    // 先按原策略选出下一笔。机械盘扫描要保持磁头方向，FCFS 必须先来先服务。
+    // 只在最短寻道优先（SSTF）或固态盘的扫描队列中考虑短请求。
+    auto normal = policy_ == DISK_SSTF ? PickNextSSTF() : io_queue_.begin();
+    auto next = normal;
+    const bool canExpedite = policy_ == DISK_SSTF || (disk_id_ == 1 && policy_ == DISK_SCAN);
+    const bool waitedTooLong = policy_ == DISK_SSTF &&
+                               completed_count_ - normal->queued_at >= MAX_BYPASS;
+    if (canExpedite && !expedited_last_ && !waitedTooLong && !normal->finishing_io) {
+        for (auto it = io_queue_.begin(); it != io_queue_.end(); ++it) {
+            // 读只替换读，写只替换写。不能为了提速把 SSD 的写请求改成读请求。
+            if (!it->finishing_io || it->is_write != normal->is_write) continue;
+
+            // 同一磁道若还有更早的请求，保持原顺序。这里只检查第一个合适的候选。
+            const bool sameTrackAhead = std::any_of(io_queue_.begin(), it,
+                [it](const DiskRequest& other) { return other.track == it->track; });
+            if (!sameTrackAhead) next = it;
+            break;
+        }
+    }
+    // 只有真的越过原候选才算一次提级。即使短请求不断到来，也不能连续插队。
+    expedited_last_ = next != normal;
     DiskRequest request = *next;
     io_queue_.erase(next);  // 硬件计算队列深度时会把正在服务的请求单独加一。
     StartRequest(request);
@@ -211,9 +234,11 @@ void DiskManager::StepDisks() {
     }
 }
 
-bool DiskManager::RequestDiskIO(int pid, int disk_id, int track, bool is_write) {
+bool DiskManager::RequestDiskIO(int pid, int disk_id, int track, bool is_write, bool finishing) {
     if (disk_id < 0 || disk_id >= static_cast<int>(disks_.size())) return false;
-    disks_[disk_id]->SubmitRequest(DiskRequest(pid, track, false, -1, is_write));
+    DiskRequest request(pid, track, false, -1, is_write);
+    request.finishing_io = finishing;
+    disks_[disk_id]->SubmitRequest(request);
     if (callbacks_) callbacks_->OnProcessBlocked(pid, STATE_BLOCKED_IO);
     return true;
 }
@@ -225,7 +250,7 @@ bool DiskManager::RequestSwapIn(int pid, int page_no, bool is_write, bool pressu
 
     // 平时由 0 号机械盘换入。它正忙且 1 号固态盘空闲时，读缺页可以走 1 号盘。
     // 写缺页仍留在 0 号盘。先检查盘数，单盘配置下就不会访问 disks_[1]。
-    // 缺页频繁时，两盘连续换入可能把刚装入、还没来得及重试的页挤出去。
+    // 当待重试进程过多，两盘连续换入可能把刚装入、还没来得及重试的页挤出去。
     // 暂停分流能放慢新页进入内存的速度，已经提交的请求仍在原盘上正常完成。
     const bool offload = !pressure && !is_write && disks_.size() > 1 &&
                          !disks_[0]->IsIdle() && disks_[1]->IsIdle();

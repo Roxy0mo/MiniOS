@@ -14,6 +14,7 @@ struct DiskRequest {
     bool is_swap;
     int swap_page;
     bool is_write;
+    bool finishing_io = false;  // 短进程的最后一笔显式读写。普通请求、换页默认不提级。
 
     DiskRequest(int p = -1, int t = 0, bool sw = false, int sp = -1, bool w = false)
         : pid(p), track(t), is_swap(sw), swap_page(sp), is_write(w) {}
@@ -55,6 +56,8 @@ private:
     int remaining_ticks_;
     long long total_seek_;
     int completed_count_;
+    static const int MAX_BYPASS = 8;  // SSTF 队首等过这么多笔请求后必须先服务。
+    bool expedited_last_ = false;    // 上次破例提级后，下一次按原顺序取请求。
     std::vector<int> block_owner_;
 
     int ComputeServiceTicks(int from_track, const DiskRequest& req) const;
@@ -71,7 +74,8 @@ public:
 
     void StepDisks();
 
-    bool RequestDiskIO(int pid, int disk_id, int track, bool is_write = false);
+    bool RequestDiskIO(int pid, int disk_id, int track, bool is_write = false,
+                       bool finishing = false);
     // pressure 只限制本次缺页换入。省略它时，仍按普通压力下的双盘规则选盘。
     bool RequestSwapIn(int pid, int page_no, bool is_write, bool pressure = false);
 

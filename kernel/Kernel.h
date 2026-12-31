@@ -8,6 +8,7 @@
 #include "../disk/DiskManager.h"
 #include "WorkloadLoader.h"
 #include <string>
+#include <set>
 #include <vector>
 
 namespace minios {
@@ -43,6 +44,11 @@ private:
     SystemConfig config_;
     bool verbose_;
     int current_tick_;
+
+    // 每个进程在一次缺页到原指令重试成功之间只占一个位置。
+    unsigned int frame_count_;
+    std::set<int> pending_retries_;
+
     int last_disk_tick_ = 0;
     int last_irq_tick_ = -1000000;
     int irq_dense_streak_ = 0;

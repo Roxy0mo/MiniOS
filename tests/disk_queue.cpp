@@ -23,7 +23,37 @@ static void checkOrder(DiskSchedPolicy policy, std::vector<int> expected) {
     assert(disk.IsIdle() && disk.GetQueueLength() == 0);
 }
 
+// 先用进程 2 占住 0 号盘，再让进程 3 缺页。移除进程 2 的请求后，
+// 哪块盘还忙，就说明换入请求发到了哪块盘。测试无需读取磁盘内部队列。
+static void checkSwapTarget(int diskCount, bool write, bool pressure, int expectedDisk) {
+    DiskManager disks(diskCount, DISK_SCAN, nullptr);
+    assert(disks.RequestDiskIO(2, 0, 50));
+    assert(disks.RequestSwapIn(3, 1, write, pressure));
+    disks.RemoveProcessFromAllDisks(2);
+    assert(disks.IsDiskBusy(0) == (expectedDisk == 0));
+    assert(disks.IsDiskBusy(1) == (expectedDisk == 1));
+}
+
+static void checkSwapRouting() {
+    checkSwapTarget(2, false, false, 1);  // 读缺页，允许空闲的 1 号盘帮忙。
+    checkSwapTarget(2, false, true,  0);  // 同样的盘状态，高压力时暂停分流。
+    checkSwapTarget(2, true,  false, 0);  // 写缺页留在 0 号盘。
+    checkSwapTarget(1, false, false, 0);  // 只有一块盘时也能正确换入。
+
+    DiskManager disks(2, DISK_SCAN, nullptr);
+    assert(disks.RequestSwapIn(2, 0, false));       // 0 号盘空闲，直接使用它。
+    assert(disks.IsDiskBusy(0) && !disks.IsDiskBusy(1));
+    assert(disks.RequestDiskIO(3, 1, 20, true));    // 显式写入仍按指定盘号执行。
+    assert(disks.IsDiskBusy(1));
+    assert(disks.RequestSwapIn(4, 1, false));       // 双盘都忙，不往 1 号盘追加。
+    disks.RemoveProcessFromAllDisks(3);
+    assert(!disks.IsDiskBusy(1));
+    disks.RemoveProcessFromAllDisks(2);
+    assert(disks.IsDiskBusy(0));
+}
+
 int main() {
+    checkSwapRouting();
     // 一个远请求与一串近请求竞争。第 8 个请求完成后应优先处理远请求。
     HardDisk busy(0, DISK_SSTF);
     busy.SubmitRequest(DiskRequest(2, 0));
@@ -58,5 +88,5 @@ int main() {
     disk.RemoveProcess(6);
     assert(finish(disk) == 7);
     assert(disk.IsIdle() && disk.GetCompletedCount() == 5);
-    std::cout << "PASS: FCFS, SSTF, SCAN/LOOK order, reversal, cancellation\n";
+    std::cout << "PASS: swap routing, FCFS, SSTF, SCAN/LOOK order, reversal, cancellation\n";
 }

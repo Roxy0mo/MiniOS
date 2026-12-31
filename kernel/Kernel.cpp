@@ -185,8 +185,18 @@ void Kernel::ExecuteOneCpuCycle() {
                 if (cycles > 1) mem_stall_cycles_ += cycles - 1;
                 pcb->AdvancePC();
             } else {
-                // 缺页时保持 PC。RequestSwapIn 会阻塞当前进程，完成后走 OnSwapInComplete。
-                disk_mgr_->RequestSwapIn(pid, page, write);
+                // TryAccess 已经把这次失败计入缺页数。开机时前几次访问常常都缺页，
+                // 先累计到 8 次再判断，避免仅凭第一次访问的 1/1 就限制双盘并行。
+                const int minFaults = 8;
+                const double highFaultRatePct = 75.0;
+                // GetFaultRate 返回百分数。8/10 = 80% 会触发限制，9/12 = 75% 不会。
+                // 每次缺页重新判断，后续命中增多、累计缺页率回落后即可恢复分流。
+                const bool pressure = mem_mgr_->GetPageFaultCount() >= minFaults &&
+                                      mem_mgr_->GetFaultRate() > highFaultRatePct;
+
+                // 缺页时不能推进 PC（下一条要执行的指令位置）。当前进程会阻塞，
+                // 换入完成后由 OnSwapInComplete 唤醒，重新执行这条 LOAD 或 STORE。
+                disk_mgr_->RequestSwapIn(pid, page, write, pressure);
             }
             break;
         }

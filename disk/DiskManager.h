@@ -72,7 +72,8 @@ public:
     void StepDisks();
 
     bool RequestDiskIO(int pid, int disk_id, int track, bool is_write = false);
-    bool RequestSwapIn(int pid, int page_no, bool is_write);
+    // pressure 只限制本次缺页换入。省略它时，仍按普通压力下的双盘规则选盘。
+    bool RequestSwapIn(int pid, int page_no, bool is_write, bool pressure = false);
 
     bool AllocateBlocks(int pid, int disk_id, int count);
     bool FreeBlock(int disk_id, int blk_id);

@@ -26,12 +26,15 @@ struct FrameEntry {
     bool referenced;
     bool dirty;
     bool pinned;      // True while a Swap-In disk transfer is in-flight for this frame
+    bool retryChance; // One deferral until the first successful retry.
     int last_access_seq;
 
-    FrameEntry() : pid(0), page_no(-1), referenced(false), dirty(false), pinned(false), last_access_seq(0) {}
+    FrameEntry() : pid(0), page_no(-1), referenced(false), dirty(false), pinned(false),
+                   retryChance(false), last_access_seq(0) {}
     bool IsFree() const { return pid == 0 && !pinned; }
     void Clear() {
-        pid = 0; page_no = -1; referenced = false; dirty = false; pinned = false; last_access_seq = 0;
+        pid = 0; page_no = -1; referenced = false; dirty = false; pinned = false;
+        retryChance = false; last_access_seq = 0;
     }
 };
 
@@ -77,8 +80,8 @@ private:
     std::map<int, std::map<int, PageTableEntry> > page_tables_;
 
     int FindFreeFrame() const;
-    int SelectVictimLRU() const;
-    int SelectVictimClock();
+    int SelectVictimLRU(int skip = -1) const;
+    int SelectVictimClock(int skip = -1);
     void EvictFrame(int frame_id);
 };
 

@@ -304,10 +304,16 @@ void ProcessManager::ApplyAging(int current_tick) {
             if (remain <= MINIOS_SHORT_AGE_MAX_REMAIN) threshold = MINIOS_SHORT_AGE_THRESHOLD;
 #endif
             // 尚未执行过的进程提前获得首次调度机会，已运行进程沿用原老化阈值。
+            // B1：Q1 中已用过少量 CPU、仅剩 EXIT 的短进程，等待满 24 拍提前升到 Q0 队尾。
             const int waited = current_tick - p->GetLastReadyTick();
             const int firstRunThreshold = 48;
-            if (waited >= threshold ||
-                (p->GetServiceTicks() == 0 && waited >= firstRunThreshold)) {
+            const int used = p->GetServiceTicks();
+            const bool endSoon = lvl == 1 && waited >= 24
+                && used >= 1 && used <= 2 && p->HasMoreInstructions()
+                && p->GetCode().size() - p->GetPC() == 1
+                && p->CurrentInstruction().op == OP_EXIT;
+            if (waited >= threshold || (used == 0 &&
+                    waited >= firstRunThreshold) || endSoon) {
                 promote.push_back(*it);
             }
         }

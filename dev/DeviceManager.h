@@ -38,6 +38,75 @@ struct ResourceLock {
     ResourceLock() : res_id(0), holder_pid(-1) {}
 };
 
+// Completion-driven APIC interrupt coalescing policy. One instance per Kernel.
+class IrqWindowPolicy {
+public:
+    IrqWindowPolicy()
+        : window_(0),
+          burst_count_(0),
+          last_completion_tick_(-1),
+          last_busy_tick_(-1),
+          open_pending_(false) {}
+
+    // Call once before DiskManager::StepDisks(). Returns the target window.
+    int decide(int tick, bool busy) {
+        if (busy) last_busy_tick_ = tick;
+
+        int target_window = window_;
+        if (window_ != 0 && last_busy_tick_ >= 0 &&
+            tick - last_busy_tick_ >= QUIET_TICKS) {
+            target_window = 0;
+        }
+        if (window_ == 0 && busy && open_pending_) {
+            target_window = OPEN_WINDOW;
+        }
+
+        open_pending_ = false;
+        if (target_window != window_) {
+            window_ = target_window;
+            ClearBurstState();
+        }
+        return window_;
+    }
+
+    // Call once after DiskManager::StepDisks() with the completions seen there.
+    void observe(int tick, int completions) {
+        if (window_ != 0 || completions <= 0) return;
+
+        for (int i = 0; i < completions; ++i) {
+            int gap = tick - last_completion_tick_;
+            if (last_completion_tick_ >= 0 && gap >= 0 && gap <= BURST_GAP_TICKS) {
+                ++burst_count_;
+            } else {
+                burst_count_ = 1;
+            }
+            last_completion_tick_ = tick;
+            if (burst_count_ >= BURST_COUNT) {
+                open_pending_ = true;
+            }
+        }
+    }
+
+private:
+    enum {
+        OPEN_WINDOW = 4,
+        QUIET_TICKS = 32,
+        BURST_COUNT = 4,
+        BURST_GAP_TICKS = 2
+    };
+
+    int window_;
+    int burst_count_;
+    int last_completion_tick_;
+    int last_busy_tick_;
+    bool open_pending_;
+
+    void ClearBurstState() {
+        burst_count_ = 0;
+        last_completion_tick_ = -1;
+    }
+};
+
 class DeviceManager {
 public:
     static const int MAX_RESOURCES = 8;

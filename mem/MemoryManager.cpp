@@ -30,18 +30,18 @@ int MemoryManager::FindFreeFrame() const {
     return -1;
 }
 
-int MemoryManager::SelectVictimLRU() const {
+int MemoryManager::SelectVictimLRU(int skip) const {
     int victim = -1;
     for (unsigned int i = 0; i < num_frames_; ++i) {
         const FrameEntry& f = frames_[i];
-        if (f.pinned || f.IsFree()) continue;
+        if (static_cast<int>(i) == skip || f.pinned || f.IsFree()) continue;
         if (victim < 0 || f.last_access_seq < frames_[victim].last_access_seq)
             victim = static_cast<int>(i);
     }
     return victim;
 }
 
-int MemoryManager::SelectVictimClock() {
+int MemoryManager::SelectVictimClock(int skip) {
     // 每轮先找未访问的干净页，再找未访问的脏页。第二遍给访问过的页一次机会。
     // 两轮后所有可淘汰页都已检查；全部被固定时返回 -1，避免死循环。
     for (int pass = 0; pass < 4; ++pass) {
@@ -50,7 +50,7 @@ int MemoryManager::SelectVictimClock() {
             const unsigned int index = clock_hand_;
             clock_hand_ = (clock_hand_ + 1) % num_frames_;
             FrameEntry& f = frames_[index];
-            if (f.pinned || f.IsFree()) continue;
+            if (static_cast<int>(index) == skip || f.pinned || f.IsFree()) continue;
             if (!f.referenced && f.dirty == dirty_pass) return static_cast<int>(index);
             if (dirty_pass && f.referenced) {
                 f.referenced = false;
@@ -91,6 +91,7 @@ bool MemoryManager::TryAccess(int pid, unsigned int vaddr, bool is_write, int& o
     }
 
     FrameEntry& frame = frames_[pte.frame_id];
+    frame.retryChance = false;
     frame.referenced = pte.referenced = true;
     frame.dirty = pte.dirty = pte.dirty || is_write;
     frame.last_access_seq = pte.last_access_seq = access_seq_;
@@ -109,8 +110,17 @@ void MemoryManager::CompleteSwapIn(int pid, int page_no, bool is_write) {
 
     int id = FindFreeFrame();
     if (id < 0) {
-        id = policy_ == REPL_LRU ? SelectVictimLRU() : SelectVictimClock();
+        const auto pick = [this](int skip) {
+            return policy_ == REPL_LRU ? SelectVictimLRU(skip) : SelectVictimClock(skip);
+        };
+        id = pick(-1);
         if (id < 0) return;
+        // 只给首选页一次让位机会；无备选时仍淘汰它，单帧也能继续。
+        if (frames_[id].retryChance) {
+            frames_[id].retryChance = false;
+            const int alt = pick(id);
+            if (alt >= 0) id = alt;
+        }
         EvictFrame(id);
     }
     PageTableEntry& pte = entry->second;
@@ -123,6 +133,7 @@ void MemoryManager::CompleteSwapIn(int pid, int page_no, bool is_write) {
     frame.referenced = pte.referenced = true;
     frame.dirty = pte.dirty = is_write;
     frame.last_access_seq = pte.last_access_seq = ++access_seq_;
+    frame.retryChance = true;
     ++swap_ins_;
 }
 

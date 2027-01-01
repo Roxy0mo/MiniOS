@@ -8,6 +8,8 @@
 #include "../disk/DiskManager.h"
 #include "WorkloadLoader.h"
 #include <string>
+#include <list>
+#include <set>
 #include <vector>
 
 namespace minios {
@@ -43,6 +45,24 @@ private:
     SystemConfig config_;
     bool verbose_;
     int current_tick_;
+
+    struct SwapWait {
+        int pid;
+        int page;
+        bool write;
+        int since;           // 缺页时的物理时钟，用于防止长请求一直等。
+        bool short_task;
+        size_t instructions; // 含当前指令。只估计剩余工作量，不读取后面的指令内容。
+    };
+    unsigned int frame_count_;
+    std::list<SwapWait> swap_waiters_;  // 缺页后还没向硬盘提交的进程，按到达顺序保存。
+    std::set<int> admitted_swaps_;      // 已提交，或者页面已到但原指令还没重试成功。
+
+    size_t SwapLimit() const;
+    void HandleFault(PCB* pcb, int page, bool write);
+    void SubmitSwap(const SwapWait& request);
+    void AdmitWaitingSwaps();
+
     int last_disk_tick_ = 0;
     int last_irq_tick_ = -1000000;
     int irq_dense_streak_ = 0;

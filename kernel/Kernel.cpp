@@ -39,6 +39,11 @@ Kernel::Kernel(const SystemConfig& cfg, bool verbose)
       mem_mgr_(NULL),
       dev_mgr_(NULL),
       disk_mgr_(NULL) {
+    // 与 MemoryManager 的构造规则一致。例：16 KB 内存、每页 4 KB，可放 4 页。
+    const unsigned int pageSize = cfg.page_size ? cfg.page_size : 4096;
+    frame_count_ = cfg.ram_bytes / pageSize;
+    if (frame_count_ == 0) frame_count_ = 1;
+
     proc_mgr_ = new ProcessManager(cfg.sched_policy, this);
     mem_mgr_  = new MemoryManager(cfg.ram_bytes, cfg.page_size, cfg.page_policy);
     dev_mgr_  = new DeviceManager(this);
@@ -85,10 +90,14 @@ void Kernel::OnProcessTerminated(int pid) {
         PCB* p = proc_mgr_ ? proc_mgr_->GetPCB(pid) : NULL;
         HwHal::Get().acct_proc_exit(pid, p ? p->GetServiceTicks() : 1);
     }
+    // 终止可能发生在等待名额、磁盘传输、等待 CPU 重试中的任一阶段。
+    swap_waiters_.remove_if([pid](const SwapWait& q) { return q.pid == pid; });
+    admitted_swaps_.erase(pid);
     mem_mgr_->FreeProcessMemory(pid);
     dev_mgr_->ReleaseAllForProcess(pid);
     // 进程可能在多块盘上都申请过空间。每块盘都要回收它尚未主动释放的块。
     disk_mgr_->RemoveProcessFromAllDisks(pid);
+    AdmitWaitingSwaps();
 }
 
 void Kernel::OnProcessBlocked(int pid, ProcessState reason) {
@@ -101,12 +110,63 @@ void Kernel::OnProcessWakeup(int pid, bool io_boost) {
     proc_mgr_->WakeupProcess(pid, io_boost);
 }
 
+size_t Kernel::SwapLimit() const {
+    // 名额覆盖“发起换入 -> 页到达 -> 原指令访问成功”全过程。
+    // 只有一两个页框时串行换入，避免两个进程还没重试就互相淘汰。
+    if (frame_count_ <= 2) return 1;
+    if (frame_count_ <= 4) return 2;
+
+    // 用累计缺页率粗略判断压力。中等内存、至少一半访问缺页时收紧到两个名额。
+    // 页框充裕时允许更多重叠，低缺页率时保留三个名额处理偶发的并发请求。
+    if (frame_count_ <= 8) return mem_mgr_->GetFaultRate() >= 50.0 ? 2 : 3;
+    return 4;
+}
+
+void Kernel::HandleFault(PCB* pcb, int page, bool write) {
+    const int pid = pcb->GetPid();
+    const size_t left = pcb->GetCode().size() - pcb->GetPC();
+    const SwapWait request = {pid, page, write, current_tick_,
+                              pcb->GetServiceTicks() <= 2 && left <= 3, left};
+    // 重试再次缺页时，进程已有名额，直接重发。否则所有名额都可能在等自己释放。
+    if (admitted_swaps_.count(pid) || admitted_swaps_.size() < SwapLimit()) {
+        SubmitSwap(request);
+    } else {
+        // 阻塞后该进程不会执行下一条指令，也就不会重复进入等待队列。
+        swap_waiters_.push_back(request);
+        OnProcessBlocked(pid, STATE_BLOCKED_PF);
+    }
+}
+
+void Kernel::SubmitSwap(const SwapWait& request) {
+    admitted_swaps_.insert(request.pid);
+    // 沿用 A2 的高压保护。还在内核等待的进程也要计入压力。
+    const bool pressure = admitted_swaps_.size() + swap_waiters_.size() > frame_count_;
+    disk_mgr_->RequestSwapIn(request.pid, request.page, request.write, pressure && !request.short_task);
+}
+
+void Kernel::AdmitWaitingSwaps() {
+    // 只在名额空出来时挑选。短任务先获得换入机会，相同长度按先来先服务。
+    // 队首已等 96 个物理周期，就把下一个空位留给它。这是优先条件而非完成保证。
+    const int maxWait = 96;
+    while (!swap_waiters_.empty() && admitted_swaps_.size() < SwapLimit()) {
+        auto next = swap_waiters_.begin();
+        if (current_tick_ - next->since < maxWait) {
+            next = std::min_element(swap_waiters_.begin(), swap_waiters_.end(),
+                [](const SwapWait& x, const SwapWait& y) { return x.instructions < y.instructions; });
+        }
+        const SwapWait request = *next;
+        swap_waiters_.erase(next);
+        SubmitSwap(request);
+    }
+}
+
 void Kernel::OnSwapInComplete(int pid, int page_no, bool is_write) {
     // 只有仍在等待换页的进程才需要恢复，避免给已退出的进程重新分配页框。
     PCB* pcb = proc_mgr_->GetPCB(pid);
     if (!pcb || pcb->GetState() != STATE_BLOCKED_PF) return;
 
     // 磁盘传输完成后，先建立页表映射，再唤醒进程。原来的读写指令还要重试。
+    // 换入完成只代表页面已经到达，进程还要排队等 CPU。这里暂不移出待重试集合。
     mem_mgr_->CompleteSwapIn(pid, page_no, is_write);
     proc_mgr_->WakeupProcess(pid, true);
 }
@@ -131,6 +191,7 @@ bool Kernel::IsFinished() const {
     }
     if (proc_mgr_->GetUserProcessCount() > 0) return false;
     if (dev_mgr_->HasActiveDevices()) return false;
+    if (!swap_waiters_.empty() || !admitted_swaps_.empty()) return false;
     if (disk_mgr_->HasActiveDiskIO()) return false;
     return true;
 }
@@ -180,13 +241,15 @@ void Kernel::ExecuteOneCpuCycle() {
             bool write = ins.op == OP_STORE;
             int page = 0;
             if (mem_mgr_->TryAccess(pid, ins.arg1, write, page)) {
+                // 只有访存成功才能释放名额。换入完成时进程还可能在等待 CPU。
+                if (admitted_swaps_.erase(pid)) AdmitWaitingSwaps();
                 // 本周期已经执行了指令。硬件返回 5 个周期时，只需再停顿 4 个周期。
                 int cycles = mem_mgr_->GetLastAccessCycles();
                 if (cycles > 1) mem_stall_cycles_ += cycles - 1;
                 pcb->AdvancePC();
             } else {
-                // 缺页时保持 PC。RequestSwapIn 会阻塞当前进程，完成后走 OnSwapInComplete。
-                disk_mgr_->RequestSwapIn(pid, page, write);
+                // 缺页时保留 PC，页面到达并重新获得 CPU 后重试同一条指令。
+                HandleFault(pcb, page, write);
             }
             break;
         }
@@ -215,7 +278,13 @@ void Kernel::ExecuteOneCpuCycle() {
             // DISK_W 0 25 表示向 0 号盘的 25 号磁道写入。读写共用同一个提交接口。
             // 请求被接受后进程立即阻塞。先推进 PC，唤醒后才不会重复提交同一次读写。
             pcb->AdvancePC();
-            if (!disk_mgr_->RequestDiskIO(pid, ins.arg1, ins.arg2, ins.op == OP_DISK_W)) {
+            // PC 已经前进。若短进程本次读写完成后只剩 EXIT，排队时间很可能
+            // 占据它的大部分周转时间。仅给磁盘一个提示，不改变 CPU 的就绪队列。
+            const bool finishing = pcb->GetServiceTicks() <= 2 && pcb->HasMoreInstructions() &&
+                                   pcb->CurrentInstruction().op == OP_EXIT;
+            const size_t left = pcb->GetCode().size() - pcb->GetPC();
+            if (!disk_mgr_->RequestDiskIO(pid, ins.arg1, ins.arg2, ins.op == OP_DISK_W,
+                                          finishing, left)) {
                 std::cerr << "[WARN] Invalid disk: " << ins.arg1 << std::endl;
             }
             break;
@@ -306,6 +375,8 @@ void Kernel::StepTick() {
     }
 
     disk_mgr_->StepDisks();
+    // 两块盘都完成本轮计时后再补交请求，新请求从下一拍开始计时。
+    AdmitWaitingSwaps();
     dev_mgr_->StepDevices();
 
     // 统一物理时钟推进：APIC 中断抢占 > TLB/DRAM 访存停顿 > 有效指令执行 > I/O 等待空闲

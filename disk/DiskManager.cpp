@@ -3,6 +3,8 @@
 #include <iostream>
 #include <cstdlib>
 #include <climits>
+#include <algorithm>
+#include <iterator>
 
 namespace minios {
 
@@ -13,6 +15,8 @@ HardDisk::HardDisk(int disk_id, DiskSchedPolicy policy)
       active_req_(-1, 0, false, -1, false),
       current_track_(0),
       remaining_ticks_(0),
+      read_ticks_(disk_id == 1 ? 2 : 5),
+      write_ticks_(disk_id == 1 ? 2 : 5),
       total_seek_(0),
       completed_count_(0),
       block_owner_(TOTAL_BLOCKS, 0) {}
@@ -39,6 +43,19 @@ void HardDisk::StartRequest(const DiskRequest& req) {
     current_track_ = req.track;
     active_req_ = req;
     remaining_ticks_ = ComputeServiceTicks(old_track, req);
+    // 只使用这一次真实的硬件返回值。读写分别做指数平均，避免把慢写当成读耗时。
+    int& estimate = req.is_write ? write_ticks_ : read_ticks_;
+    estimate = (estimate + remaining_ticks_ + 1) / 2;  // 新旧各一半，向上取整。
+}
+
+long long HardDisk::EstimateReadTicks() const {
+    // 若再加一笔读，预计耗时 = 当前剩余时间 + 队列工作量 + 这笔读本身。
+    // 未来的插队、寻道和热节流不可预知，所以估算只用于选盘，不用于计时。
+    long long total = remaining_ticks_ + read_ticks_;
+    for (const DiskRequest& req : io_queue_) {
+        total += req.is_write ? write_ticks_ : read_ticks_;
+    }
+    return total;
 }
 
 void HardDisk::InsertSCAN(const DiskRequest& req) {
@@ -58,6 +75,13 @@ void HardDisk::InsertSCAN(const DiskRequest& req) {
         if (ascending && req.track < it->track) break;
         if (!ascending && req.track > it->track) break;
     }
+    // SSD 可能在扫描途中提早处理短请求，磁头方向因此改变。
+    // 新请求不能越过已经排在同一磁道的读写，即便插入点因转向而提前。
+    if (disk_id_ == 1 && policy_ == DISK_SCAN) {
+        for (auto older = it; older != io_queue_.end(); ++older) {
+            if (older->track == req.track) it = std::next(older);
+        }
+    }
     io_queue_.insert(it, req);
 }
 
@@ -66,8 +90,7 @@ std::list<DiskRequest>::iterator HardDisk::PickNextSSTF() {
     auto best = io_queue_.begin();
     // SSTF 按到达顺序保存等待队列。若队首已经等过 8 次完成事件，
     // 就让它先执行，避免近磁道请求不断插队。这里数的是请求，不是时钟周期。
-    const int maxBypass = 8;
-    if (completed_count_ - best->queued_at >= maxBypass) return best;
+    if (completed_count_ - best->queued_at >= MAX_BYPASS) return best;
     for (auto it = io_queue_.begin(); it != io_queue_.end(); ++it) {
         if (std::abs(it->track - current_track_) < std::abs(best->track - current_track_)) {
             best = it;
@@ -76,10 +99,61 @@ std::list<DiskRequest>::iterator HardDisk::PickNextSSTF() {
     return best;
 }
 
+std::list<DiskRequest>::iterator HardDisk::PickSSD(std::list<DiskRequest>::iterator normal) {
+    // SSD 上先看等待时间。老请求超过阈值时，下一次选盘内请求就优先服务它。
+    const int maxWait = 96;
+    auto oldest = std::min_element(io_queue_.begin(), io_queue_.end(),
+        [](const DiskRequest& x, const DiskRequest& y) { return x.arrival_tick < y.arrival_tick; });
+    if (tick_ - oldest->arrival_tick >= maxWait) return oldest;
+    if (expedited_last_ || normal->finishing_io) return normal;
+
+    // 只在相同读写类型中给剩余指令少的进程一次优先机会。
+    // 最后只剩 EXIT 的短作业排在最前面。不把换页请求当作短进程的收尾指令。
+    auto best = normal;
+    size_t fewest = normal->instructions_left;
+    for (auto it = io_queue_.begin(); it != io_queue_.end(); ++it) {
+        if (it->is_swap || it->is_write != normal->is_write) continue;
+        const size_t left = it->finishing_io ? 0 : it->instructions_left;
+        if (left >= fewest) continue;
+        const bool blocked = std::any_of(io_queue_.begin(), it,
+            [it](const DiskRequest& earlier) { return earlier.track == it->track; });
+        if (!blocked) {
+            best = it;
+            fewest = left;
+        }
+    }
+    return best;
+}
+
 void HardDisk::StartNextRequest() {
-    if (io_queue_.empty()) return;
-    // FCFS 按到达顺序出队，扫描队列已经排好序，只有 SSTF 需要现场比较。
-    auto next = policy_ == DISK_SSTF ? PickNextSSTF() : io_queue_.begin();
+    if (io_queue_.empty()) {
+        expedited_last_ = false;
+        return;
+    }
+
+    // 先按原策略选出下一笔。机械盘扫描要保持磁头方向，FCFS 必须先来先服务。
+    // 只在最短寻道优先（SSTF）或固态盘的扫描队列中考虑短请求。
+    auto normal = policy_ == DISK_SSTF ? PickNextSSTF() : io_queue_.begin();
+    auto next = normal;
+    const bool ssd = disk_id_ == 1 && (policy_ == DISK_SCAN || policy_ == DISK_SSTF);
+    const bool waitedTooLong = policy_ == DISK_SSTF &&
+                               completed_count_ - normal->queued_at >= MAX_BYPASS;
+    if (ssd && !waitedTooLong) {
+        next = PickSSD(normal);
+    } else if (policy_ == DISK_SSTF && !expedited_last_ && !waitedTooLong && !normal->finishing_io) {
+        for (auto it = io_queue_.begin(); it != io_queue_.end(); ++it) {
+            // 读只替换读，写只替换写。不能为了提速把 SSD 的写请求改成读请求。
+            if (!it->finishing_io || it->is_write != normal->is_write) continue;
+
+            // 同一磁道若还有更早的请求，保持原顺序。这里只检查第一个合适的候选。
+            const bool sameTrackAhead = std::any_of(io_queue_.begin(), it,
+                [it](const DiskRequest& other) { return other.track == it->track; });
+            if (!sameTrackAhead) next = it;
+            break;
+        }
+    }
+    // 普通短请求不能连续插队。超时保护和 SSTF 队首保护优先。
+    expedited_last_ = next != normal;
     DiskRequest request = *next;
     io_queue_.erase(next);  // 硬件计算队列深度时会把正在服务的请求单独加一。
     StartRequest(request);
@@ -89,16 +163,19 @@ void HardDisk::SubmitRequest(const DiskRequest& req) {
     if (IsIdle()) {
         StartRequest(req);
     } else {
+        DiskRequest waiting = req;
+        waiting.arrival_tick = tick_;
+        waiting.queued_at = completed_count_;
         if (policy_ == DISK_SCAN || policy_ == DISK_LOOK) {
-            InsertSCAN(req);
+            InsertSCAN(waiting);
         } else {
-            io_queue_.push_back(req);
-            io_queue_.back().queued_at = completed_count_;
+            io_queue_.push_back(waiting);
         }
     }
 }
 
 bool HardDisk::StepTick(DiskRequest& out_done) {
+    ++tick_;  // 每次 StepTick 都是一拍，空闲时也要前进。
     if (IsIdle()) return false;
     remaining_ticks_--;
     if (remaining_ticks_ > 0) return false;
@@ -181,7 +258,7 @@ void HardDisk::PrintStatus() const {
 // ==================== DiskManager ====================
 
 DiskManager::DiskManager(int num_disks, DiskSchedPolicy policy, IKernelCallbacks* callbacks)
-    : callbacks_(callbacks), ssd_swap_counter_(0) {
+    : callbacks_(callbacks) {
     if (num_disks < 1) num_disks = 1;
     for (int i = 0; i < num_disks; ++i) {
         disks_.push_back(new HardDisk(i, policy));
@@ -211,22 +288,34 @@ void DiskManager::StepDisks() {
     }
 }
 
-bool DiskManager::RequestDiskIO(int pid, int disk_id, int track, bool is_write) {
+bool DiskManager::RequestDiskIO(int pid, int disk_id, int track, bool is_write, bool finishing,
+                                size_t instructions_left) {
     if (disk_id < 0 || disk_id >= static_cast<int>(disks_.size())) return false;
-    disks_[disk_id]->SubmitRequest(DiskRequest(pid, track, false, -1, is_write));
+    DiskRequest request(pid, track, false, -1, is_write);
+    request.finishing_io = finishing;
+    request.instructions_left = instructions_left;
+    disks_[disk_id]->SubmitRequest(request);
     if (callbacks_) callbacks_->OnProcessBlocked(pid, STATE_BLOCKED_IO);
     return true;
 }
 
-bool DiskManager::RequestSwapIn(int pid, int page_no, bool is_write) {
+bool DiskManager::RequestSwapIn(int pid, int page_no, bool is_write, bool pressure) {
     if (disks_.empty()) return false;
     // 保留原有换页磁道映射。普通 DISK_R 和 DISK_W 仍使用指令指定的盘号。
     int swap_track = 150 + ((pid * 7 + page_no * 5) % 48);
-    // 机械盘忙时让空闲的固态盘并行处理读缺页，不在固态盘追加排队。
-    // 写缺页仍走原盘，避免增加固态盘写入和垃圾回收。
-    const bool offload = !is_write && disks_.size() > 1 &&
-                         !disks_[0]->IsIdle() && disks_[1]->IsIdle();
-    disks_[offload ? 1 : 0]->SubmitRequest(DiskRequest(pid, swap_track, true, page_no, is_write));
+
+    // 只有读缺页可以选盘。显式 DISK_R、DISK_W 仍按指令中的盘号执行。
+    bool offload = false;
+    if (!pressure && !is_write && disks_.size() > 1 && !disks_[0]->IsIdle()) {
+        const HardDisk& hdd = *disks_[0];
+        const HardDisk& ssd = *disks_[1];
+        // 固态盘空闲时沿用原来的并行分流。双盘都忙时，机械盘至少还排着一笔
+        // 才考虑切换，避免为了很小的预计收益干扰正在工作的另一块盘。
+        offload = ssd.IsIdle() || (hdd.GetQueueLength() >= 2 &&
+                                   ssd.EstimateReadTicks() < hdd.EstimateReadTicks());
+    }
+    const int target = offload ? 1 : 0;
+    disks_[target]->SubmitRequest(DiskRequest(pid, swap_track, true, page_no, is_write));
     if (callbacks_) callbacks_->OnProcessBlocked(pid, STATE_BLOCKED_PF);
     return true;
 }

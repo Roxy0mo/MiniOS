@@ -195,12 +195,106 @@ static void testProcessExitCleanup() {
     requirePidSequence(spool_callbacks.woken_pids, std::vector<int>{6, 7}, "spool cleanup idempotence");
 }
 
+static void testIrqWindowPolicy() {
+    // D1 hand example: completions at 10, 12, 13 and 15 open at tick 16.
+    {
+        IrqWindowPolicy policy;
+        assert(policy.decide(0, false) == 0);
+
+        assert(policy.decide(10, true) == 0);
+        policy.observe(10, 1);
+        assert(policy.decide(11, true) == 0);
+        policy.observe(11, 0);
+        assert(policy.decide(12, true) == 0);
+        policy.observe(12, 1);
+        assert(policy.decide(13, true) == 0);
+        policy.observe(13, 1);
+        assert(policy.decide(14, true) == 0);
+        policy.observe(14, 0);
+        assert(policy.decide(15, true) == 0);
+        policy.observe(15, 1);
+        assert(policy.decide(16, true) == 4);
+        policy.observe(16, 1);
+
+        for (int tick = 17; tick <= 47; ++tick) {
+            assert(policy.decide(tick, false) == 4);
+            policy.observe(tick, 0);
+        }
+        assert(policy.decide(48, false) == 0);
+        policy.observe(48, 0);
+    }
+
+    // Two completions in one tick have gap 0 and can complete a burst.
+    {
+        IrqWindowPolicy policy;
+        assert(policy.decide(0, true) == 0);
+        policy.observe(0, 2);
+        assert(policy.decide(1, true) == 0);
+        policy.observe(1, 2);
+        assert(policy.decide(2, true) == 4);
+    }
+
+    // An idle tick cancels a pending open request.
+    {
+        IrqWindowPolicy policy;
+        assert(policy.decide(0, true) == 0);
+        policy.observe(0, 4);
+        assert(policy.decide(1, false) == 0);
+        assert(policy.decide(2, true) == 0);
+    }
+
+    // A gap greater than 2 resets the streak; quiet time starts at the last busy tick.
+    {
+        IrqWindowPolicy policy;
+        assert(policy.decide(0, true) == 0);
+        policy.observe(0, 1);
+        assert(policy.decide(1, true) == 0);
+        policy.observe(1, 1);
+        assert(policy.decide(2, true) == 0);
+        policy.observe(2, 1);
+        assert(policy.decide(5, true) == 0);
+        policy.observe(5, 1);
+        assert(policy.decide(6, true) == 0);
+        policy.observe(6, 1);
+        assert(policy.decide(7, true) == 0);
+        policy.observe(7, 1);
+        assert(policy.decide(8, true) == 0);
+        policy.observe(8, 1);
+        assert(policy.decide(9, true) == 4);
+        assert(policy.decide(20, true) == 4);
+        assert(policy.decide(51, false) == 4);
+        assert(policy.decide(52, false) == 0);
+    }
+
+    // Open windows ignore completions; a close clears any old burst state.
+    {
+        IrqWindowPolicy policy;
+        assert(policy.decide(0, true) == 0);
+        policy.observe(0, 4);
+        assert(policy.decide(1, true) == 4);
+        policy.observe(2, 100);
+        assert(policy.decide(32, false) == 4);
+        assert(policy.decide(33, false) == 0);
+
+        assert(policy.decide(34, true) == 0);
+        policy.observe(34, 1);
+        assert(policy.decide(35, true) == 0);
+        policy.observe(35, 1);
+        assert(policy.decide(36, true) == 0);
+        policy.observe(36, 1);
+        assert(policy.decide(37, true) == 0);
+        policy.observe(37, 1);
+        assert(policy.decide(38, true) == 4);
+    }
+}
+
 int main() {
     testSpoolingQueue();
     testExclusiveQueue();
     testMutexQueue();
     testDeadlockDetectionAndRecovery();
     testProcessExitCleanup();
-    std::cout << "PASS: device manager spooling, exclusive, mutex, deadlock, cleanup\n";
+    testIrqWindowPolicy();
+    std::cout << "PASS: device manager spooling, exclusive, mutex, deadlock, cleanup, irq policy\n";
     return 0;
 }

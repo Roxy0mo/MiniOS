@@ -108,7 +108,74 @@ static void checkFinishingIO() {
     for (int id : {10, 3, 11}) assert(finish(aged) == id);
 }
 
+
+// 比较双盘都忙时的两种情况。移除其他 PID 后，只有换入所在的盘还会忙。
+static void checkBusyRouting() {
+    for (bool hddSlower : {false, true}) {
+        DiskManager disks(2, DISK_SCAN, nullptr);
+        disks.RequestDiskIO(2, 0, hddSlower ? 175 : 0);
+        disks.RequestDiskIO(3, 0, 25);
+        disks.RequestDiskIO(4, 1, hddSlower ? 25 : 175);
+        // 额外积压在目标盘上。用明显的队列差异，不假设硬件库和回退计时相等。
+        for (int pid = 6; pid <= 15; ++pid)
+            disks.RequestDiskIO(pid, hddSlower ? 0 : 1, 40);
+        assert(disks.RequestSwapIn(5, 0, false));
+        for (int pid = 6; pid <= 15; ++pid) disks.RemoveProcessFromAllDisks(pid);
+        for (int pid : {2, 3, 4}) disks.RemoveProcessFromAllDisks(pid);
+        assert(disks.IsDiskBusy(1) == hddSlower);
+        assert(disks.IsDiskBusy(0) != hddSlower);
+    }
+}
+
+// 构造读请求。left 是这笔 I/O 完成后还剩多少条指令。
+static DiskRequest readWithWork(int pid, int track, size_t left) {
+    DiskRequest req(pid, track);
+    req.instructions_left = left;
+    return req;
+}
+
+static void checkSSDOrder() {
+    HardDisk disk(1, DISK_SCAN);
+    disk.SubmitRequest(DiskRequest(2, 50));
+    disk.SubmitRequest(readWithWork(3, 60, 7));
+    disk.SubmitRequest(readWithWork(4, 70, 3));
+    disk.SubmitRequest(readWithWork(5, 80, 2));
+    // 5 优先一次，接下来必须先处理原队首 3。
+    for (int pid : {2, 5, 3, 4}) assert(finish(disk) == pid);
+
+    HardDisk same(1, DISK_SCAN);
+    same.SubmitRequest(DiskRequest(2, 20));
+    same.SubmitRequest(DiskRequest(3, 30, false, -1, true));
+    same.SubmitRequest(readWithWork(4, 30, 1));
+    same.SubmitRequest(readWithWork(5, 40, 2));
+    for (int pid : {2, 3, 4, 5}) assert(finish(same) == pid);
+
+    // 第 3 个进程先等 1 拍，后面不断有靠近磁头的请求到达。
+    HardDisk busy(1, DISK_SCAN);
+    busy.SubmitRequest(DiskRequest(2, 175));
+    busy.SubmitRequest(DiskRequest(3, 190));
+    DiskRequest done;
+    assert(!busy.StepTick(done));
+    // 让近请求一直保持两笔。只用真实步进数判断超时，不依赖某个固定的服务耗时。
+    busy.SubmitRequest(DiskRequest(4, 175));
+    busy.SubmitRequest(DiskRequest(5, 175));
+    int next = 6;
+    for (int tick = 2; tick <= 200; ++tick) {
+        if (!busy.StepTick(done)) continue;
+        assert(done.pid != 3);
+        if (tick >= 96) {
+            assert(finish(busy) == 3);
+            return;
+        }
+        busy.SubmitRequest(DiskRequest(next++, 175));
+    }
+    assert(false && "no completion after deadline");
+}
+
+
 int main() {
+    checkBusyRouting();
+    checkSSDOrder();
     checkSwapRouting();
     checkFinishingIO();
     // 一个远请求与一串近请求竞争。第 8 个请求完成后应优先处理远请求。
@@ -145,5 +212,5 @@ int main() {
     disk.RemoveProcess(6);
     assert(finish(disk) == 7);
     assert(disk.IsIdle() && disk.GetCompletedCount() == 5);
-    std::cout << "PASS: bounded final I/O, swap routing, FCFS, SSTF, SCAN/LOOK order, reversal, cancellation\n";
+    std::cout << "PASS: ECT, SSD aging, bounded final I/O, swap routing, FCFS, SSTF, SCAN/LOOK order, reversal, cancellation\n";
 }
